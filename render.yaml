@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: pulse
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm run migrate && npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: 20
+      - key: SMS_PROVIDER
+        value: console
+      - key: DATABASE_URL
+        sync: false
