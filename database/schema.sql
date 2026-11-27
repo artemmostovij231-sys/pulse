@@ -65,3 +65,13 @@ create table if not exists messages (
   created_at timestamptz not null default now()
 );
 create index if not exists messages_chat_idx on messages (chat_id, id desc);
+
+create table if not exists admin_log (
+  id bigserial primary key,
+  actor_id bigint references users(id) on delete set null,
+  action text not null,
+  target_id bigint references users(id) on delete set null,
+  details jsonb not null default '{}',
+  created_at timestamptz not null default now()
+);
+create index if not exists admin_log_idx on admin_log (id desc);

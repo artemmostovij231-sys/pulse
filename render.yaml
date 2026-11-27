@@ -15,3 +15,9 @@ services:
         value: console
       - key: DATABASE_URL
         sync: false
+      - key: OWNER_PHONE
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_CHAT_ID
+        sync: false

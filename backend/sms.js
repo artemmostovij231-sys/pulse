@@ -1,6 +1,21 @@
-// Отправка SMS. Провайдер выбирается через SMS_PROVIDER.
+// Доставка кода входа. Провайдер выбирается через SMS_PROVIDER:
+//   console  — в консоль/логи сервера (только для разработки)
+//   telegram — сообщение от вашего Telegram-бота (бесплатно)
+//   twilio   — настоящее SMS через Twilio
 export async function sendSms(phone, text) {
   const provider = process.env.SMS_PROVIDER || 'console';
+
+  if (provider === 'telegram') {
+    const { TELEGRAM_BOT_TOKEN: bot, TELEGRAM_CHAT_ID: chat } = process.env;
+    if (!bot || !chat) throw new Error('Telegram не настроен: проверьте TELEGRAM_BOT_TOKEN и TELEGRAM_CHAT_ID');
+    const res = await fetch(`https://api.telegram.org/bot${bot}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: chat, text })
+    });
+    if (!res.ok) throw new Error('Telegram вернул ошибку ' + res.status);
+    return { dev: false };
+  }
 
   if (provider === 'twilio') {
     const { TWILIO_ACCOUNT_SID: sid, TWILIO_AUTH_TOKEN: token, TWILIO_FROM: from } = process.env;

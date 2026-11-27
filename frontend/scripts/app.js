@@ -71,13 +71,32 @@ async function boot() {
   await wait(Math.max(0, 1700 - (Date.now() - t0)));
   $('.splash').classList.add('out');
   await wait(400);
-  S.me ? startMain() : authPhone();
+  S.me ? startMain() : authLogin();
 }
 
 /* ───────── Регистрация и вход ───────── */
 function authCard(...kids) {
   root.replaceChildren(el('div', { class: 'auth' }, el('div', { class: 'card' },
     el('img', { class: 'lg', src: '/assets/logo.svg', alt: '' }), ...kids)));
+}
+
+function authLogin() {
+  const un = el('input', { placeholder: 'Username', autocapitalize: 'none', autocomplete: 'username', required: true });
+  const pw = el('input', { type: 'password', placeholder: 'Пароль', autocomplete: 'current-password', required: true });
+  const err = el('div', { class: 'err' });
+  const btn = el('button', { class: 'btn', type: 'submit' }, 'Войти');
+  authCard(
+    el('h2', {}, 'Вход в Pulse'),
+    el('p', { class: 'sub' }, 'Введите username и пароль, которые выдал владелец.'),
+    el('form', { class: 'card', style: 'padding:0;border:0;background:none;box-shadow:none', onsubmit: async (e) => {
+      e.preventDefault(); err.textContent = ''; btn.disabled = true;
+      try {
+        await api('/api/auth/login', 'POST', { username: un.value, password: pw.value });
+        S.me = (await api('/api/me')).user; startMain();
+      } catch (x) { err.textContent = x.message; btn.disabled = false; }
+    } }, el('label', {}, 'Username', un), el('label', {}, 'Пароль', pw), err, btn,
+      el('button', { class: 'btn ghost', type: 'button', onclick: authPhone }, 'Вход для владельца по номеру')));
+  un.focus();
 }
 
 function authPhone() {
@@ -93,7 +112,8 @@ function authPhone() {
         const r = await api('/api/auth/request-code', 'POST', { phone: phone.value });
         authCode(phone.value, r.dev);
       } catch (x) { err.textContent = x.message; btn.disabled = false; }
-    } }, el('label', {}, 'Номер телефона', phone), err, btn));
+    } }, el('label', {}, 'Номер телефона', phone), err, btn,
+      el('button', { class: 'btn ghost', type: 'button', onclick: authLogin }, 'Войти по паролю')));
   phone.focus();
 }
 
@@ -215,15 +235,28 @@ function profileView() {
   const name = el('input', { value: S.me.displayName, maxlength: 50 });
   const bio = el('textarea', { rows: 3, maxlength: 200 }); bio.value = S.me.bio || '';
   const msg = el('div', { class: 'hint ok' });
+  const cur = el('input', { type: 'password', placeholder: 'Текущий пароль', autocomplete: 'current-password' });
+  const nxt = el('input', { type: 'password', placeholder: 'Новый пароль (от 8 символов)', autocomplete: 'new-password' });
+  const pmsg = el('div', { class: 'hint' });
+  const passBtn = el('button', { class: 'btn ghost', onclick: async () => {
+    try {
+      await api('/api/me/password', 'POST', { current: cur.value, next: nxt.value });
+      S.me.hasPassword = true; pmsg.className = 'hint ok'; pmsg.textContent = 'Пароль изменён'; cur.value = ''; nxt.value = '';
+    } catch (x) { pmsg.className = 'hint bad'; pmsg.textContent = x.message; }
+  } }, 'Сменить пароль');
+  const staff = ['owner', 'admin', 'moderator'].includes(S.me.role);
   return el('div', { class: 'profile' },
     avatar(S.me.displayName, S.me.id, 'xl'),
     el('h3', {}, S.me.displayName), el('div', { class: 'un' }, '@' + S.me.username),
+    el('div', { class: 'un' }, 'Номер: ' + (S.me.phone || 'Не привязан')),
     el('div', { class: 'f' },
       el('label', {}, 'Имя', name), el('label', {}, 'О себе', bio), msg,
       el('button', { class: 'btn', onclick: async () => {
         try { S.me = (await api('/api/me', 'PATCH', { displayName: name.value, bio: bio.value })).user; msg.className = 'hint ok'; msg.textContent = 'Сохранено'; }
         catch (x) { msg.className = 'hint bad'; msg.textContent = x.message; }
       } }, 'Сохранить'),
+      staff ? el('a', { class: 'btn ghost', href: '/admin.html', style: 'text-align:center;text-decoration:none' }, 'Админ-панель') : null,
+      el('label', {}, 'Пароль'), S.me.hasPassword ? cur : null, nxt, pmsg, passBtn,
       el('button', { class: 'btn danger', onclick: logout }, 'Выйти из аккаунта')));
 }
 
@@ -231,7 +264,7 @@ async function logout() {
   try { await api('/api/auth/logout', 'POST'); } catch { /* ignore */ }
   const ws = S.ws; S.ws = null; S.me = null; ws && ws.close();
   Object.assign(S, { chats: [], activeId: null, msgs: {}, reply: null, editing: null, tab: 'chats', query: '', results: null });
-  authPhone();
+  authLogin();
 }
 
 /* ───────── Чаты и сообщения ───────── */
@@ -354,11 +387,14 @@ function setConn(on) {
 }
 
 function connect() {
-  if (S.ws) return;
+  if (S.ws || !S.me) return;
   const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
   S.ws = ws;
   ws.onopen = () => { setConn(true); if (S.me) loadChats(); };
-  ws.onclose = () => { setConn(false); if (S.ws === ws) S.ws = null; if (S.me) setTimeout(connect, 2000); };
+  ws.onclose = () => {
+    setConn(false); if (S.ws === ws) S.ws = null;
+    if (S.me) { api('/api/me').catch((e) => { if (e.status === 401) logout(); }); setTimeout(connect, 2000); }
+  };
   ws.onmessage = (e) => { try { onWs(JSON.parse(e.data)); } catch { /* ignore */ } };
 }
 

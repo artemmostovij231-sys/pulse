@@ -11,6 +11,8 @@ import { parse as parseCookie } from 'cookie';
 import { WebSocketServer } from 'ws';
 import { q } from './db.js';
 import { sendSms } from './sms.js';
+import { hashPassword, verifyPassword, DUMMY } from './passwords.js';
+import { mountAdmin } from './admin.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 3000;
@@ -24,15 +26,17 @@ const normPhone = (p) => {
   const d = String(p || '').replace(/[\s()-]/g, '');
   return /^\+\d{10,15}$/.test(d) ? d : null;
 };
+const OWNER_PHONE = normPhone(process.env.OWNER_PHONE);
 const likeEscape = (s) => s.replace(/[\\%_]/g, '\\$&');
 
 const publicUser = (u) => ({
   id: Number(u.id), username: u.username, displayName: u.display_name, bio: u.bio,
-  role: u.role, phone: u.phone
+  role: u.role, phone: u.phone, hasPassword: !!u.password_hash
 });
 
 /* ───────── HTTP ───────── */
 const app = express();
+const clients = new Map(); // userId -> Set<ws>
 app.set('trust proxy', 1);
 app.use(helmet({
   contentSecurityPolicy: {
@@ -76,6 +80,8 @@ async function startSession(req, res, userId) {
 app.post('/api/auth/request-code', authLimiter, async (req, res) => {
   const phone = normPhone(req.body.phone);
   if (!phone) return res.status(400).json({ error: 'Введите номер в формате +79991234567' });
+  if (!OWNER_PHONE) return res.status(503).json({ error: 'На сервере не задан OWNER_PHONE' });
+  if (phone !== OWNER_PHONE) return res.status(403).json({ error: 'Вход по номеру закрыт. Войдите по username и паролю, которые выдал владелец.' });
   const recent = await q(
     `select 1 from otp_codes where phone = $1 and created_at > now() - interval '60 seconds'`, [phone]);
   if (recent.rowCount) return res.status(429).json({ error: 'Новый код можно запросить через минуту' });
@@ -92,6 +98,7 @@ app.post('/api/auth/verify-code', authLimiter, async (req, res) => {
   const phone = normPhone(req.body.phone);
   const code = String(req.body.code || '');
   if (!phone || !/^\d{6}$/.test(code)) return res.status(400).json({ error: 'Неверные данные' });
+  if (!OWNER_PHONE || phone !== OWNER_PHONE) return res.status(403).json({ error: 'Вход по номеру закрыт' });
   const r = await q(
     `select * from otp_codes where phone = $1 and not used and expires_at > now()
      order by created_at desc limit 1`, [phone]);
@@ -106,6 +113,8 @@ app.post('/api/auth/verify-code', authLimiter, async (req, res) => {
   const u = (await q('select * from users where phone = $1', [phone])).rows[0];
   if (u) {
     if (u.is_blocked) return res.status(403).json({ error: 'Аккаунт заблокирован' });
+    // Первый OWNER: номер из OWNER_PHONE, подтверждённый кодом, получает роль, пока владельца нет.
+    await q(`update users set role = 'owner' where id = $1 and not exists (select 1 from users where role = 'owner')`, [u.id]);
     await startSession(req, res, u.id);
     return res.json({ registered: true });
   }
@@ -127,7 +136,8 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
   if (!t) return res.status(400).json({ error: 'Сессия регистрации истекла. Начните заново' });
   try {
     const u = (await q(
-      `insert into users (phone, username, display_name, bio) values ($1, $2, $3, $4) returning id`,
+      `insert into users (phone, username, display_name, bio, role)
+       values ($1, $2, $3, $4, case when exists (select 1 from users where role = 'owner') then 'user' else 'owner' end) returning id`,
       [t.phone, username, displayName, bio])).rows[0];
     await q('delete from signup_tickets where token_hash = $1', [tk]);
     await startSession(req, res, u.id);
@@ -160,6 +170,35 @@ app.patch('/api/me', auth, async (req, res) => {
   const u = (await q('update users set display_name = $1, bio = $2 where id = $3 returning *',
     [displayName, bio, req.user.id])).rows[0];
   res.json({ user: publicUser(u) });
+});
+
+/* Вход по паролю (для аккаунтов, созданных владельцем) */
+const fails = new Map(); // username -> { n, until }
+app.post('/api/auth/login', authLimiter, async (req, res) => {
+  const username = String(req.body.username || '').toLowerCase().replace(/^@/, '').slice(0, 40);
+  const password = String(req.body.password || '').slice(0, 200);
+  const f = fails.get(username);
+  if (f && f.until > Date.now()) return res.status(429).json({ error: 'Слишком много попыток. Подождите 15 минут' });
+  const u = (await q('select * from users where lower(username) = $1', [username])).rows[0];
+  const ok = await verifyPassword(password, (u && u.password_hash) || DUMMY);
+  if (!u || !u.password_hash || !ok) {
+    if (u) { const n = (f && f.n || 0) + 1; fails.set(username, { n, until: n >= 5 ? Date.now() + 15 * 60_000 : 0 }); }
+    return res.status(401).json({ error: 'Неверный username или пароль' });
+  }
+  if (u.is_blocked) return res.status(403).json({ error: 'Аккаунт заблокирован' });
+  fails.delete(username);
+  await startSession(req, res, u.id);
+  res.json({ ok: true });
+});
+
+app.post('/api/me/password', auth, authLimiter, async (req, res) => {
+  const next = String(req.body.next || '');
+  if (next.length < 8 || next.length > 128) return res.status(400).json({ error: 'Пароль: от 8 до 128 символов' });
+  if (req.user.password_hash && !(await verifyPassword(String(req.body.current || ''), req.user.password_hash)))
+    return res.status(403).json({ error: 'Текущий пароль неверный' });
+  await q('update users set password_hash = $1 where id = $2', [await hashPassword(next), req.user.id]);
+  await q('delete from sessions where user_id = $1 and token_hash <> $2', [req.user.id, sha(req.cookies[COOKIE])]);
+  res.json({ ok: true });
 });
 
 /* Поиск и чаты */
@@ -237,6 +276,7 @@ app.get('/api/chats/:id/messages', auth, async (req, res) => {
   res.json({ messages: r.rows.reverse().map(shapeMsg) });
 });
 
+mountAdmin(app, { auth, clients, USERNAME_RE });
 app.get('/healthz', (req, res) => res.send('ok'));
 app.use(express.static(path.join(__dirname, '../frontend')));
 app.use('/api', (req, res) => res.status(404).json({ error: 'Не найдено' }));
@@ -248,8 +288,6 @@ app.use((err, req, res, next) => {
 /* ───────── WebSocket ───────── */
 const server = http.createServer(app);
 const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
-const clients = new Map(); // userId -> Set<ws>
-
 function pushTo(ids, payload) {
   const s = JSON.stringify(payload);
   for (const id of ids) for (const ws of clients.get(Number(id)) || []) if (ws.readyState === 1) ws.send(s);
