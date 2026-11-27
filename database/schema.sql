@@ -75,3 +75,13 @@ create table if not exists admin_log (
   created_at timestamptz not null default now()
 );
 create index if not exists admin_log_idx on admin_log (id desc);
+
+create table if not exists settings (
+  key text primary key,
+  value text not null
+);
+
+create table if not exists admin_sessions (
+  token_hash text primary key,
+  expires_at timestamptz not null
+);

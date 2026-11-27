@@ -1,15 +1,78 @@
 import express from 'express';
 import { q } from './db.js';
-import { hashPassword } from './passwords.js';
+import crypto from 'node:crypto';
+import { hashPassword, verifyPassword } from './passwords.js';
+
+export const PANEL_COOKIE = 'pulse_admin';
+const sha = (x) => crypto.createHash('sha256').update(x).digest('hex');
+const getSetting = async (k) => (await q('select value from settings where key = $1', [k])).rows[0]?.value;
+const setSetting = (k, v) => q(
+  'insert into settings (key, value) values ($1, $2) on conflict (key) do update set value = excluded.value', [k, v]);
+const OWNER_ACTOR = { id: null, role: 'owner', username: 'panel' };
+
+export async function hasPanelSession(t) {
+  if (!t) return false;
+  return (await q('select 1 from admin_sessions where token_hash = $1 and expires_at > now()', [sha(String(t))])).rowCount > 0;
+}
+
+// Первый запуск: пароль панели берётся из ADMIN_INITIAL_PASSWORD и сохраняется ТОЛЬКО как хеш.
+export async function seedAdminPassword() {
+  const init = process.env.ADMIN_INITIAL_PASSWORD;
+  if (!init || await getSetting('admin_password_hash')) return;
+  await setSetting('admin_password_hash', await hashPassword(init));
+  console.log('Пароль админ-панели задан (хранится как хеш).');
+}
 
 const RANK = { user: 0, moderator: 1, admin: 2, owner: 3 };
 
-export function mountAdmin(app, { auth, clients, USERNAME_RE }) {
+export function mountAdmin(app, { clients, USERNAME_RE, startSession, PROD }) {
   const r = express.Router();
   const need = (role) => (req, res, next) =>
     RANK[req.user.role] >= RANK[role] ? next() : res.status(403).json({ error: 'Недостаточно прав' });
   // Все проверки прав выполняются здесь, на сервере. Роль берётся из базы, а не из запроса клиента.
-  r.use(auth, need('moderator'));
+
+  // Вход в панель: только пароль, проверка на сервере. После 5 ошибок блокировка растёт (15 мин, 30 мин ... до суток).
+  r.post('/login', async (req, res) => {
+    const hash = await getSetting('admin_password_hash');
+    if (!hash) return res.status(503).json({ error: 'Пароль панели не задан (ADMIN_INITIAL_PASSWORD)' });
+    const st = JSON.parse((await getSetting('admin_fail')) || '{"n":0,"until":0}');
+    if (st.until > Date.now()) return res.status(429).json({ error: `Слишком много попыток. Подождите ${Math.ceil((st.until - Date.now()) / 60000)} мин.` });
+    if (!(await verifyPassword(String(req.body.password || '').slice(0, 200), hash))) {
+      const n = st.n + 1;
+      const until = n >= 5 ? Date.now() + Math.min(15 * 60_000 * 2 ** (n - 5), 864e5) : 0;
+      await setSetting('admin_fail', JSON.stringify({ n, until }));
+      await log(null, 'panel_login_failed', null, { n });
+      return res.status(401).json({ error: 'Неверный пароль' });
+    }
+    await setSetting('admin_fail', '{"n":0,"until":0}');
+    const t = crypto.randomBytes(32).toString('base64url');
+    await q(`insert into admin_sessions (token_hash, expires_at) values ($1, now() + interval '12 hours')`, [sha(t)]);
+    res.cookie(PANEL_COOKIE, t, { httpOnly: true, sameSite: 'strict', secure: PROD, maxAge: 12 * 3600_000 });
+    await log(null, 'panel_login', null);
+    res.json({ ok: true });
+  });
+
+  r.use(async (req, res, next) => {
+    if (!(await hasPanelSession(req.cookies[PANEL_COOKIE]))) return res.status(401).json({ error: 'Нужен пароль панели' });
+    req.user = OWNER_ACTOR;
+    next();
+  });
+  r.get('/session', (req, res) => res.json({ ok: true }));
+  r.post('/logout', async (req, res) => {
+    await q('delete from admin_sessions where token_hash = $1', [sha(String(req.cookies[PANEL_COOKIE]))]);
+    res.clearCookie(PANEL_COOKIE);
+    res.json({ ok: true });
+  });
+  r.post('/password', async (req, res) => {
+    const next = String(req.body.next || '');
+    if (next.length < 8 || next.length > 128) return res.status(400).json({ error: 'Новый пароль: от 8 до 128 символов' });
+    if (!(await verifyPassword(String(req.body.current || ''), await getSetting('admin_password_hash'))))
+      return res.status(403).json({ error: 'Текущий пароль неверный' });
+    await setSetting('admin_password_hash', await hashPassword(next));
+    await q('delete from admin_sessions where token_hash <> $1', [sha(String(req.cookies[PANEL_COOKIE]))]);
+    await log(null, 'panel_password_changed', null);
+    res.json({ ok: true });
+  });
 
   const log = (actor, action, target, details = {}) =>
     q('insert into admin_log (actor_id, action, target_id, details) values ($1, $2, $3, $4)',
@@ -100,6 +163,18 @@ export function mountAdmin(app, { auth, clients, USERNAME_RE }) {
       if (e.code === '23505') return res.status(409).json({ error: 'Такой username уже занят' });
       throw e;
     }
+  });
+
+  // Вход в аккаунт без номера (созданный владельцем). Аккаунты с номером недоступны: это чужая переписка.
+  r.post('/users/:id/enter', async (req, res) => {
+    const id = Number(req.params.id);
+    const t = (await q('select id, phone, is_blocked from users where id = $1', [id])).rows[0];
+    if (!t) return res.status(404).json({ error: 'Пользователь не найден' });
+    if (t.phone) return res.status(403).json({ error: 'Войти можно только в аккаунты без номера' });
+    if (t.is_blocked) return res.status(403).json({ error: 'Аккаунт заблокирован' });
+    await startSession(req, res, id);
+    await log(null, 'enter_account', id);
+    res.json({ ok: true });
   });
 
   r.get('/logs', need('admin'), async (req, res) => {

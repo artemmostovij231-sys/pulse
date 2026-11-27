@@ -244,7 +244,7 @@ function profileView() {
       S.me.hasPassword = true; pmsg.className = 'hint ok'; pmsg.textContent = 'Пароль изменён'; cur.value = ''; nxt.value = '';
     } catch (x) { pmsg.className = 'hint bad'; pmsg.textContent = x.message; }
   } }, 'Сменить пароль');
-  const staff = ['owner', 'admin', 'moderator'].includes(S.me.role);
+  const staff = S.me.panel || ['owner', 'admin', 'moderator'].includes(S.me.role);
   return el('div', { class: 'profile' },
     avatar(S.me.displayName, S.me.id, 'xl'),
     el('h3', {}, S.me.displayName), el('div', { class: 'un' }, '@' + S.me.username),

@@ -27,23 +27,37 @@ const avatar = (u) => { const a = el('div', { class: 'avatar sm', style: `--h:${
 let me, tab;
 const content = el('div');
 
+function login(note) {
+  const pw = el('input', { type: 'password', placeholder: 'Пароль панели', autocomplete: 'current-password', required: true });
+  const err = el('div', { class: 'err' }, note || '');
+  const btn = el('button', { class: 'btn', type: 'submit' }, 'Войти');
+  root.replaceChildren(el('div', { class: 'auth' }, el('div', { class: 'card' },
+    el('img', { class: 'lg', src: '/assets/logo.svg', alt: '' }), el('h2', {}, 'Админ-панель Pulse'),
+    el('p', { class: 'sub' }, 'Введите пароль администратора.'),
+    el('form', { class: 'card', style: 'padding:0;border:0;background:none;box-shadow:none', onsubmit: async (e) => {
+      e.preventDefault(); err.textContent = ''; btn.disabled = true;
+      try { await api('/api/admin/login', 'POST', { password: pw.value }); init(); }
+      catch (x) { err.textContent = x.message; btn.disabled = false; }
+    } }, pw, err, btn), el('a', { href: '/', style: 'color:var(--muted);text-align:center' }, '← В мессенджер'))));
+  pw.focus();
+}
+
 async function init() {
-  try { me = (await api('/api/me')).user; } catch { location.href = '/'; return; }
-  if (RANK[me.role] < 1) { location.href = '/'; return; }
-  const tabs = [['users', 'Пользователи', 1]];
-  if (RANK[me.role] >= 2) tabs.unshift(['stats', 'Обзор', 2], ['logs', 'Журнал', 2]);
-  if (me.role === 'owner') tabs.splice(2, 0, ['create', 'Создать аккаунт', 3]);
-  const bar = el('div', { class: 'tabs' }, ...tabs.map(([id, label]) =>
-    el('button', { 'data-t': id, onclick: () => show(id) }, label)));
+  try { await api('/api/admin/session'); } catch (e) { return login(e.status === 503 ? e.message : ''); }
+  me = { role: 'owner', displayName: 'Владелец', username: 'owner', phone: null, id: 0 };
+  const tabs = [['stats', 'Обзор'], ['users', 'Пользователи'], ['create', 'Создать аккаунт'], ['logs', 'Журнал'], ['security', 'Безопасность']];
+  const bar = el('div', { class: 'tabs' }, ...tabs.map(([id, label]) => el('button', { 'data-t': id, onclick: () => show(id) }, label)));
   root.replaceChildren(el('div', { class: 'adm' },
-    el('div', { class: 'top' }, el('img', { src: '/assets/logo.svg', alt: '' }), el('b', {}, 'Pulse · Админ-панель'), el('a', { href: '/' }, '← Мессенджер')),
-    me.role === 'owner' ? ownerCard() : null, bar, content));
-  show(tabs[0][0]);
+    el('div', { class: 'top' }, el('img', { src: '/assets/logo.svg', alt: '' }), el('b', {}, 'Pulse · Админ-панель'),
+      el('a', { href: '/' }, '← Мессенджер'),
+      el('a', { href: '#', onclick: async (e) => { e.preventDefault(); await api('/api/admin/logout', 'POST').catch(() => {}); init(); } }, 'Выйти')),
+    ownerCard(), bar, content));
+  show('stats');
 }
 
 function ownerCard() {
   return el('div', { class: 'owner' }, avatar(me),
-    el('div', {}, el('h2', {}, me.displayName), el('p', {}, '@' + me.username + ' · ' + (me.phone || 'Не привязан')),
+    el('div', {}, el('h2', {}, me.displayName), el('p', {}, 'Системный владелец Pulse'),
       el('span', { class: 'tag' }, 'OWNER'), el('p', { style: 'margin-top:6px' }, 'Полный доступ: роли, аккаунты без номера, журнал.')));
 }
 
@@ -51,7 +65,7 @@ function show(id) {
   tab = id;
   document.querySelectorAll('.tabs button').forEach((b) => b.classList.toggle('on', b.dataset.t === id));
   content.replaceChildren(el('div', { class: 'empty' }, 'Загрузка…'));
-  ({ stats, users, create, logs })[id]().catch((e) => content.replaceChildren(el('div', { class: 'empty' }, e.message)));
+  ({ stats, users, create, logs, security })[id]().catch((e) => content.replaceChildren(el('div', { class: 'empty' }, e.message)));
 }
 
 function chart(title, rows, key) {
@@ -102,7 +116,8 @@ async function users() {
         sel.value = u.role;
         sel.addEventListener('change', () => act(() => api(`/api/admin/users/${u.id}/role`, 'POST', { role: sel.value })));
         return sel;
-      })() : null) : null);
+      })() : null) : null,
+    u.phone === null && !u.blocked ? el('button', { class: 'btn', onclick: () => act(async () => { await api(`/api/admin/users/${u.id}/enter`, 'POST'); location.href = '/'; }) }, 'Войти в аккаунт') : null);
   input.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(() => load().catch(() => {}), 250); });
   content.replaceChildren(el('div', { class: 'panel' }, input, list));
   await load();
@@ -132,10 +147,22 @@ async function create() {
 
 async function logs() {
   const { logs: ls } = await api('/api/admin/logs');
-  const names = { block: 'Блокировка', unblock: 'Разблокировка', role: 'Смена роли', create_account: 'Создан аккаунт без номера' };
+  const names = { panel_login: 'Вход в панель', panel_login_failed: 'Неудачная попытка входа в панель', panel_password_changed: 'Смена пароля панели', enter_account: 'Вход в аккаунт', block: 'Блокировка', unblock: 'Разблокировка', role: 'Смена роли', create_account: 'Создан аккаунт без номера' };
   content.replaceChildren(el('div', { class: 'panel' }, el('h3', {}, 'Журнал действий'),
     ...(ls.length ? ls.map((l) => el('div', { class: 'logrow' }, (names[l.action] || l.action) + (l.target ? ' → @' + l.target : ''),
       el('small', {}, fmt(l.at) + ' · @' + (l.actor || '—') + (l.details && l.details.to ? ' · ' + l.details.from + ' → ' + l.details.to : '')))) : [el('div', { class: 'empty' }, 'Записей пока нет')])));
+}
+
+async function security() {
+  const cur = el('input', { type: 'password', placeholder: 'Текущий пароль', autocomplete: 'current-password' });
+  const nxt = el('input', { type: 'password', placeholder: 'Новый пароль (от 8 символов)', autocomplete: 'new-password' });
+  const msg = el('div', { class: 'hint' });
+  const btn = el('button', { class: 'btn', onclick: async () => {
+    try { await api('/api/admin/password', 'POST', { current: cur.value, next: nxt.value }); msg.className = 'hint ok'; msg.textContent = 'Пароль панели изменён'; cur.value = ''; nxt.value = ''; }
+    catch (e) { msg.className = 'hint bad'; msg.textContent = e.message; }
+  } }, 'Сменить пароль панели');
+  content.replaceChildren(el('div', { class: 'panel' }, el('h3', {}, 'Пароль админ-панели'),
+    el('p', { style: 'color:var(--muted);font-size:14px' }, 'Короткий пароль легко подобрать. Рекомендуем заменить его на длинный.'), cur, nxt, msg, btn));
 }
 
 init();

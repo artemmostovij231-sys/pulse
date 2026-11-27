@@ -12,7 +12,7 @@ import { WebSocketServer } from 'ws';
 import { q } from './db.js';
 import { sendSms } from './sms.js';
 import { hashPassword, verifyPassword, DUMMY } from './passwords.js';
-import { mountAdmin } from './admin.js';
+import { mountAdmin, seedAdminPassword, hasPanelSession, PANEL_COOKIE } from './admin.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 3000;
@@ -162,7 +162,8 @@ app.get('/api/username/check', async (req, res) => {
 });
 
 /* Профиль */
-app.get('/api/me', auth, (req, res) => res.json({ user: publicUser(req.user) }));
+app.get('/api/me', auth, async (req, res) =>
+  res.json({ user: { ...publicUser(req.user), panel: await hasPanelSession(req.cookies[PANEL_COOKIE]) } }));
 app.patch('/api/me', auth, async (req, res) => {
   const displayName = String(req.body.displayName ?? req.user.display_name).trim().slice(0, 50);
   const bio = String(req.body.bio ?? req.user.bio).trim().slice(0, 200);
@@ -276,7 +277,7 @@ app.get('/api/chats/:id/messages', auth, async (req, res) => {
   res.json({ messages: r.rows.reverse().map(shapeMsg) });
 });
 
-mountAdmin(app, { auth, clients, USERNAME_RE });
+mountAdmin(app, { clients, USERNAME_RE, startSession, PROD });
 app.get('/healthz', (req, res) => res.send('ok'));
 app.use(express.static(path.join(__dirname, '../frontend')));
 app.use('/api', (req, res) => res.status(404).json({ error: 'Не найдено' }));
@@ -387,6 +388,8 @@ setInterval(() => {
   q(`delete from otp_codes where expires_at < now() - interval '1 day'`).catch(() => {});
   q(`delete from signup_tickets where expires_at < now()`).catch(() => {});
   q(`delete from sessions where expires_at < now()`).catch(() => {});
+  q(`delete from admin_sessions where expires_at < now()`).catch(() => {});
 }, 3_600_000);
 
+await seedAdminPassword().catch((e) => console.error('seed admin:', e.message));
 server.listen(PORT, () => console.log(`Pulse запущен: http://localhost:${PORT}`));
