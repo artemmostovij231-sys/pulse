@@ -11,6 +11,7 @@ import { parse as parseCookie } from 'cookie';
 import { WebSocketServer } from 'ws';
 import { q } from './db.js';
 import { sendSms } from './sms.js';
+import { startBot, botUsername } from './telegram.js';
 import { hashPassword, verifyPassword, DUMMY } from './passwords.js';
 import { mountAdmin, seedAdminPassword, hasPanelSession, PANEL_COOKIE } from './admin.js';
 
@@ -80,17 +81,20 @@ async function startSession(req, res, userId) {
 app.post('/api/auth/request-code', authLimiter, async (req, res) => {
   const phone = normPhone(req.body.phone);
   if (!phone) return res.status(400).json({ error: 'Введите номер в формате +79991234567' });
-  if (!OWNER_PHONE) return res.status(503).json({ error: 'На сервере не задан OWNER_PHONE' });
-  if (phone !== OWNER_PHONE) return res.status(403).json({ error: 'Вход по номеру закрыт. Войдите по username и паролю, которые выдал владелец.' });
   const recent = await q(
     `select 1 from otp_codes where phone = $1 and created_at > now() - interval '60 seconds'`, [phone]);
   if (recent.rowCount) return res.status(429).json({ error: 'Новый код можно запросить через минуту' });
   const code = String(crypto.randomInt(0, 1_000_000)).padStart(6, '0');
-  await q(`insert into otp_codes (phone, code_hash, expires_at)
-           values ($1, $2, now() + interval '5 minutes')`, [phone, sha(code + phone)]);
+  const otpRow = (await q(`insert into otp_codes (phone, code_hash, expires_at)
+           values ($1, $2, now() + interval '5 minutes') returning id`, [phone, sha(code + phone)])).rows[0];
   let info;
   try { info = await sendSms(phone, `Pulse: ваш код ${code}`); }
-  catch (e) { console.error(e); return res.status(502).json({ error: 'Не удалось отправить SMS' }); }
+  catch (e) {
+    await q('delete from otp_codes where id = $1', [otpRow.id]);
+    if (e.code === 'NO_LINK') return res.status(409).json({ error: 'Сначала откройте бота Pulse в Telegram, нажмите Start и «Поделиться номером».', bot: botUsername });
+    console.error(e);
+    return res.status(502).json({ error: 'Не удалось отправить код' });
+  }
   res.json({ ok: true, dev: info.dev });
 });
 
@@ -98,7 +102,6 @@ app.post('/api/auth/verify-code', authLimiter, async (req, res) => {
   const phone = normPhone(req.body.phone);
   const code = String(req.body.code || '');
   if (!phone || !/^\d{6}$/.test(code)) return res.status(400).json({ error: 'Неверные данные' });
-  if (!OWNER_PHONE || phone !== OWNER_PHONE) return res.status(403).json({ error: 'Вход по номеру закрыт' });
   const r = await q(
     `select * from otp_codes where phone = $1 and not used and expires_at > now()
      order by created_at desc limit 1`, [phone]);
@@ -114,7 +117,8 @@ app.post('/api/auth/verify-code', authLimiter, async (req, res) => {
   if (u) {
     if (u.is_blocked) return res.status(403).json({ error: 'Аккаунт заблокирован' });
     // Первый OWNER: номер из OWNER_PHONE, подтверждённый кодом, получает роль, пока владельца нет.
-    await q(`update users set role = 'owner' where id = $1 and not exists (select 1 from users where role = 'owner')`, [u.id]);
+    if (OWNER_PHONE && phone === OWNER_PHONE)
+      await q(`update users set role = 'owner' where id = $1 and not exists (select 1 from users where role = 'owner')`, [u.id]);
     await startSession(req, res, u.id);
     return res.json({ registered: true });
   }
@@ -137,8 +141,8 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
   try {
     const u = (await q(
       `insert into users (phone, username, display_name, bio, role)
-       values ($1, $2, $3, $4, case when exists (select 1 from users where role = 'owner') then 'user' else 'owner' end) returning id`,
-      [t.phone, username, displayName, bio])).rows[0];
+       values ($1, $2, $3, $4, case when $5::boolean and not exists (select 1 from users where role = 'owner') then 'owner' else 'user' end) returning id`,
+      [t.phone, username, displayName, bio, Boolean(OWNER_PHONE) && t.phone === OWNER_PHONE])).rows[0];
     await q('delete from signup_tickets where token_hash = $1', [tk]);
     await startSession(req, res, u.id);
     res.json({ ok: true });
@@ -391,5 +395,6 @@ setInterval(() => {
   q(`delete from admin_sessions where expires_at < now()`).catch(() => {});
 }, 3_600_000);
 
+startBot();
 await seedAdminPassword().catch((e) => console.error('seed admin:', e.message));
 server.listen(PORT, () => console.log(`Pulse запущен: http://localhost:${PORT}`));

@@ -37,7 +37,7 @@ async function api(url, method = 'GET', body) {
     body: body ? JSON.stringify(body) : undefined
   });
   const d = await r.json().catch(() => ({}));
-  if (!r.ok) throw Object.assign(new Error(d.error || 'Ошибка запроса'), { status: r.status });
+  if (!r.ok) throw Object.assign(new Error(d.error || 'Ошибка запроса'), { status: r.status, data: d });
   return d;
 }
 
@@ -71,7 +71,7 @@ async function boot() {
   await wait(Math.max(0, 1700 - (Date.now() - t0)));
   $('.splash').classList.add('out');
   await wait(400);
-  S.me ? startMain() : authLogin();
+  S.me ? startMain() : authPhone();
 }
 
 /* ───────── Регистрация и вход ───────── */
@@ -87,7 +87,7 @@ function authLogin() {
   const btn = el('button', { class: 'btn', type: 'submit' }, 'Войти');
   authCard(
     el('h2', {}, 'Вход в Pulse'),
-    el('p', { class: 'sub' }, 'Введите username и пароль, которые выдал владелец.'),
+    el('p', { class: 'sub' }, 'Для аккаунтов без номера, которые создал владелец.'),
     el('form', { class: 'card', style: 'padding:0;border:0;background:none;box-shadow:none', onsubmit: async (e) => {
       e.preventDefault(); err.textContent = ''; btn.disabled = true;
       try {
@@ -95,7 +95,7 @@ function authLogin() {
         S.me = (await api('/api/me')).user; startMain();
       } catch (x) { err.textContent = x.message; btn.disabled = false; }
     } }, el('label', {}, 'Username', un), el('label', {}, 'Пароль', pw), err, btn,
-      el('button', { class: 'btn ghost', type: 'button', onclick: authPhone }, 'Вход для владельца по номеру')));
+      el('button', { class: 'btn ghost', type: 'button', onclick: authPhone }, 'Войти или зарегистрироваться по номеру')));
   un.focus();
 }
 
@@ -105,13 +105,16 @@ function authPhone() {
   const btn = el('button', { class: 'btn', type: 'submit' }, 'Получить код');
   authCard(
     el('h2', {}, 'Вход в Pulse'),
-    el('p', { class: 'sub' }, 'Введите номер телефона. Мы отправим код в SMS.'),
+    el('p', { class: 'sub' }, 'Введите номер телефона. Код придёт в Telegram-бота Pulse: один раз откройте его, нажмите Start и «Поделиться номером».'),
     el('form', { class: 'card', style: 'padding:0;border:0;background:none;box-shadow:none', onsubmit: async (e) => {
       e.preventDefault(); err.textContent = ''; btn.disabled = true;
       try {
         const r = await api('/api/auth/request-code', 'POST', { phone: phone.value });
         authCode(phone.value, r.dev);
-      } catch (x) { err.textContent = x.message; btn.disabled = false; }
+      } catch (x) {
+        err.replaceChildren(x.message + ' ', x.data && x.data.bot ? el('a', { href: 'https://t.me/' + x.data.bot, target: '_blank', rel: 'noopener', style: 'color:var(--a2)' }, 'Открыть @' + x.data.bot) : '');
+        btn.disabled = false;
+      }
     } }, el('label', {}, 'Номер телефона', phone), err, btn,
       el('button', { class: 'btn ghost', type: 'button', onclick: authLogin }, 'Войти по паролю')));
   phone.focus();
@@ -124,7 +127,7 @@ function authCode(phoneValue, dev) {
   authCard(
     el('h2', {}, 'Введите код'),
     el('p', { class: 'sub' }, `Код отправлен на ${phoneValue}`),
-    dev ? el('p', { class: 'hint dev' }, 'Режим разработки: код выведен в консоль сервера.') : null,
+    el('p', { class: 'hint dev' }, dev ? 'Режим разработки: код выведен в консоль сервера.' : 'Код отправлен в Telegram-бота Pulse.'),
     el('form', { class: 'card', style: 'padding:0;border:0;background:none;box-shadow:none', onsubmit: async (e) => {
       e.preventDefault(); err.textContent = ''; btn.disabled = true;
       try {
@@ -264,7 +267,7 @@ async function logout() {
   try { await api('/api/auth/logout', 'POST'); } catch { /* ignore */ }
   const ws = S.ws; S.ws = null; S.me = null; ws && ws.close();
   Object.assign(S, { chats: [], activeId: null, msgs: {}, reply: null, editing: null, tab: 'chats', query: '', results: null });
-  authLogin();
+  authPhone();
 }
 
 /* ───────── Чаты и сообщения ───────── */

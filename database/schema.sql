@@ -85,3 +85,9 @@ create table if not exists admin_sessions (
   token_hash text primary key,
   expires_at timestamptz not null
 );
+
+create table if not exists telegram_links (
+  phone text primary key,
+  chat_id bigint not null,
+  created_at timestamptz not null default now()
+);
