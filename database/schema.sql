@@ -91,3 +91,22 @@ create table if not exists telegram_links (
   chat_id bigint not null,
   created_at timestamptz not null default now()
 );
+
+alter table users add column if not exists avatar bytea;
+alter table users add column if not exists has_avatar boolean not null default false;
+alter table users add column if not exists avatar_v int not null default 0;
+alter table users add column if not exists show_phone boolean not null default false;
+alter table users add column if not exists show_username boolean not null default true;
+alter table users add column if not exists hide_last_seen boolean not null default false;
+alter table users add column if not exists balance bigint not null default 100;
+alter table users add column if not exists last_bonus timestamptz;
+
+create table if not exists gift_sends (
+  id bigserial primary key,
+  from_id bigint references users(id) on delete set null,
+  to_id bigint not null references users(id) on delete cascade,
+  gift_id text not null,
+  note text not null default '',
+  created_at timestamptz not null default now()
+);
+create index if not exists gift_sends_to_idx on gift_sends (to_id, created_at desc);

@@ -9,7 +9,8 @@ import cookieParser from 'cookie-parser';
 import rateLimit from 'express-rate-limit';
 import { parse as parseCookie } from 'cookie';
 import { WebSocketServer } from 'ws';
-import { q } from './db.js';
+import { q, pool } from './db.js';
+import { GIFTS, DAILY_BONUS } from './gifts.js';
 import { sendSms } from './sms.js';
 import { startBot, botUsername } from './telegram.js';
 import { hashPassword, verifyPassword, DUMMY } from './passwords.js';
@@ -21,6 +22,8 @@ const PROD = process.env.NODE_ENV === 'production';
 const COOKIE = 'pulse_sid';
 const USERNAME_RE = /^[a-z][a-z0-9_]{3,19}$/;
 
+const UCOLS = 'id, phone, password_hash, username, display_name, bio, role, is_blocked, has_avatar, avatar_v, show_phone, show_username, hide_last_seen, balance, last_bonus, created_at, last_seen';
+const UCOLS_U = UCOLS.split(', ').map((c) => 'u.' + c).join(', ');
 const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
 const token = () => crypto.randomBytes(32).toString('base64url');
 const normPhone = (p) => {
@@ -32,7 +35,9 @@ const likeEscape = (s) => s.replace(/[\\%_]/g, '\\$&');
 
 const publicUser = (u) => ({
   id: Number(u.id), username: u.username, displayName: u.display_name, bio: u.bio,
-  role: u.role, phone: u.phone, hasPassword: !!u.password_hash
+  role: u.role, phone: u.phone, hasPassword: !!u.password_hash,
+  avatarV: u.has_avatar ? u.avatar_v : 0, balance: Number(u.balance),
+  showPhone: u.show_phone, showUsername: u.show_username, hideLastSeen: u.hide_last_seen
 });
 
 /* ───────── HTTP ───────── */
@@ -59,7 +64,7 @@ const authLimiter = rateLimit({ windowMs: 15 * 60_000, limit: 20 });
 async function sessionUser(t) {
   if (!t) return null;
   const r = await q(
-    `select u.* from sessions s join users u on u.id = s.user_id
+    `select ${UCOLS_U} from sessions s join users u on u.id = s.user_id
      where s.token_hash = $1 and s.expires_at > now() and not u.is_blocked`, [sha(t)]);
   return r.rows[0] || null;
 }
@@ -113,7 +118,7 @@ app.post('/api/auth/verify-code', authLimiter, async (req, res) => {
   if (!ok) return res.status(400).json({ error: 'Неверный код' });
   await q('update otp_codes set used = true where id = $1', [otp.id]);
 
-  const u = (await q('select * from users where phone = $1', [phone])).rows[0];
+  const u = (await q(`select ${UCOLS} from users where phone = $1`, [phone])).rows[0];
   if (u) {
     if (u.is_blocked) return res.status(403).json({ error: 'Аккаунт заблокирован' });
     // Первый OWNER: номер из OWNER_PHONE, подтверждённый кодом, получает роль, пока владельца нет.
@@ -169,12 +174,35 @@ app.get('/api/username/check', async (req, res) => {
 app.get('/api/me', auth, async (req, res) =>
   res.json({ user: { ...publicUser(req.user), panel: await hasPanelSession(req.cookies[PANEL_COOKIE]) } }));
 app.patch('/api/me', auth, async (req, res) => {
+  const bool = (v, d) => (typeof v === 'boolean' ? v : d);
   const displayName = String(req.body.displayName ?? req.user.display_name).trim().slice(0, 50);
   const bio = String(req.body.bio ?? req.user.bio).trim().slice(0, 200);
   if (!displayName) return res.status(400).json({ error: 'Имя не может быть пустым' });
-  const u = (await q('update users set display_name = $1, bio = $2 where id = $3 returning *',
-    [displayName, bio, req.user.id])).rows[0];
+  const u = (await q(
+    `update users set display_name = $1, bio = $2, show_phone = $3, show_username = $4, hide_last_seen = $5
+     where id = $6 returning ${UCOLS}`,
+    [displayName, bio, bool(req.body.showPhone, req.user.show_phone), bool(req.body.showUsername, req.user.show_username),
+      bool(req.body.hideLastSeen, req.user.hide_last_seen), req.user.id])).rows[0];
   res.json({ user: publicUser(u) });
+});
+
+/* Аватар хранится в базе (Render не хранит файлы). Клиент сжимает фото до 256x256 JPEG. */
+app.get('/api/avatars/:id', auth, async (req, res) => {
+  const u = (await q('select avatar from users where id = $1 and has_avatar', [Number(req.params.id) || 0])).rows[0];
+  if (!u || !u.avatar) return res.status(404).end();
+  res.set({ 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, max-age=31536000, immutable', 'X-Content-Type-Options': 'nosniff' });
+  res.send(u.avatar);
+});
+app.post('/api/me/avatar', auth, express.raw({ type: 'image/jpeg', limit: '300kb' }), async (req, res) => {
+  const b = req.body;
+  if (!Buffer.isBuffer(b) || b.length < 100 || b.length > 300 * 1024 || b[0] !== 0xff || b[1] !== 0xd8 || b[2] !== 0xff)
+    return res.status(400).json({ error: 'Нужен JPEG до 300 КБ' });
+  const r = await q('update users set avatar = $1, has_avatar = true, avatar_v = avatar_v + 1 where id = $2 returning avatar_v', [b, req.user.id]);
+  res.json({ avatarV: r.rows[0].avatar_v });
+});
+app.delete('/api/me/avatar', auth, async (req, res) => {
+  await q('update users set avatar = null, has_avatar = false, avatar_v = avatar_v + 1 where id = $1', [req.user.id]);
+  res.json({ avatarV: 0 });
 });
 
 /* Вход по паролю (для аккаунтов, созданных владельцем) */
@@ -184,7 +212,7 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
   const password = String(req.body.password || '').slice(0, 200);
   const f = fails.get(username);
   if (f && f.until > Date.now()) return res.status(429).json({ error: 'Слишком много попыток. Подождите 15 минут' });
-  const u = (await q('select * from users where lower(username) = $1', [username])).rows[0];
+  const u = (await q(`select ${UCOLS} from users where lower(username) = $1`, [username])).rows[0];
   const ok = await verifyPassword(password, (u && u.password_hash) || DUMMY);
   if (!u || !u.password_hash || !ok) {
     if (u) { const n = (f && f.n || 0) + 1; fails.set(username, { n, until: n >= 5 ? Date.now() + 15 * 60_000 : 0 }); }
@@ -208,14 +236,79 @@ app.post('/api/me/password', auth, authLimiter, async (req, res) => {
 
 /* Поиск и чаты */
 app.get('/api/users/search', auth, async (req, res) => {
-  const s = String(req.query.q || '').trim().replace(/^@/, '');
-  if (s.length < 2) return res.json({ users: [] });
+  const t = String(req.query.q || '').trim().replace(/^@/, '');
+  if (t.length < 2) return res.json({ users: [] });
   const r = await q(
-    `select id, username, display_name from users
-     where (username ilike $1 escape '\\' or display_name ilike $1 escape '\\')
-       and id <> $2 and not is_blocked order by username limit 20`,
-    [likeEscape(s) + '%', req.user.id]);
-  res.json({ users: r.rows.map((u) => ({ id: Number(u.id), username: u.username, displayName: u.display_name })) });
+    `select id, username, display_name, show_username, has_avatar, avatar_v from users
+     where ((show_username and username ilike $1 escape '\\') or display_name ilike $1 escape '\\')
+       and id <> $2 and not is_blocked order by display_name limit 20`,
+    [likeEscape(t) + '%', req.user.id]);
+  res.json({ users: r.rows.map((u) => ({ id: Number(u.id), username: u.show_username ? u.username : null, displayName: u.display_name, avatarV: u.has_avatar ? u.avatar_v : 0 })) });
+});
+
+/* Профиль другого пользователя с учётом приватности */
+app.get('/api/users/:id', auth, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id)) return res.status(400).json({ error: 'Неверный id' });
+  const u = (await q(`select ${UCOLS} from users where id = $1 and not is_blocked`, [id])).rows[0];
+  if (!u) return res.status(404).json({ error: 'Пользователь не найден' });
+  const self = id === Number(req.user.id);
+  const gifts = (await q(`select gift_id, count(*) as c from gift_sends where to_id = $1 group by gift_id order by max(created_at) desc`, [id])).rows
+    .map((g) => { const it = GIFTS.find((x) => x.id === g.gift_id); return it ? { id: it.id, emoji: it.emoji, name: it.name, count: Number(g.c) } : null; })
+    .filter(Boolean);
+  const seenHidden = u.hide_last_seen && !self;
+  res.json({
+    user: {
+      id, displayName: u.display_name, bio: u.bio,
+      username: self || u.show_username ? u.username : null,
+      phoneState: !u.phone ? 'none' : self || u.show_phone ? 'visible' : 'hidden',
+      phone: self || u.show_phone ? u.phone : null,
+      online: clients.has(id) && !seenHidden, lastSeen: seenHidden ? null : u.last_seen,
+      avatarV: u.has_avatar ? u.avatar_v : 0
+    },
+    gifts
+  });
+});
+
+/* Подарки и валюта «искры» */
+app.get('/api/gifts', auth, async (req, res) => {
+  const r = (await q(`select balance, (last_bonus is null or last_bonus < now() - interval '20 hours') as ready from users where id = $1`, [req.user.id])).rows[0];
+  res.json({ catalog: GIFTS, balance: Number(r.balance), bonusReady: r.ready, bonus: DAILY_BONUS });
+});
+app.post('/api/bonus/claim', auth, async (req, res) => {
+  const r = await q(
+    `update users set balance = balance + $1, last_bonus = now()
+     where id = $2 and (last_bonus is null or last_bonus < now() - interval '20 hours') returning balance`, [DAILY_BONUS, req.user.id]);
+  if (!r.rowCount) return res.status(429).json({ error: 'Бонус уже получен. Приходите позже' });
+  res.json({ balance: Number(r.rows[0].balance) });
+});
+app.post('/api/gifts/send', auth, async (req, res) => {
+  const gift = GIFTS.find((g) => g.id === req.body.giftId);
+  const to = Number(req.body.toId);
+  const me = Number(req.user.id);
+  if (!gift || !Number.isInteger(to) || to === me) return res.status(400).json({ error: 'Неверный подарок или получатель' });
+  if (!(await q('select 1 from users where id = $1 and not is_blocked', [to])).rowCount) return res.status(404).json({ error: 'Пользователь не найден' });
+  const note = String(req.body.note || '').trim().slice(0, 100);
+  const key = [me, to].sort((a, b) => a - b).join(':');
+  const client = await pool.connect();
+  try {
+    await client.query('begin');
+    const pay = await client.query('update users set balance = balance - $1 where id = $2 and balance >= $1 returning balance', [gift.price, me]);
+    if (!pay.rowCount) { await client.query('rollback'); return res.status(402).json({ error: 'Не хватает искр' }); }
+    await client.query('insert into gift_sends (from_id, to_id, gift_id, note) values ($1, $2, $3, $4)', [me, to, gift.id, note]);
+    const c = (await client.query(`insert into chats (type, direct_key) values ('direct', $1)
+      on conflict (direct_key) do update set direct_key = excluded.direct_key returning id`, [key])).rows[0];
+    await client.query('insert into chat_members (chat_id, user_id) values ($1, $2), ($1, $3) on conflict do nothing', [c.id, me, to]);
+    const text = `🎁 Подарок: ${gift.emoji} ${gift.name}` + (note ? ` — ${note}` : '');
+    const m = (await client.query('insert into messages (chat_id, sender_id, text) values ($1, $2, $3) returning id', [c.id, me, text])).rows[0];
+    await client.query('commit');
+    const msg = shapeMsg((await q(`${MSG_SQL} where m.id = $1`, [m.id])).rows[0]);
+    pushTo(await memberIds(c.id), { t: 'message', message: msg });
+    res.json({ ok: true, balance: Number(pay.rows[0].balance) });
+  } catch (e) {
+    await client.query('rollback').catch(() => {});
+    throw e;
+  } finally { client.release(); }
 });
 
 app.post('/api/chats/direct', auth, async (req, res) => {
@@ -234,7 +327,7 @@ app.post('/api/chats/direct', auth, async (req, res) => {
 
 app.get('/api/chats', auth, async (req, res) => {
   const r = await q(
-    `select c.id, u.id as peer_id, u.username, u.display_name, u.last_seen,
+    `select c.id, u.id as peer_id, u.username, u.display_name, u.last_seen, u.has_avatar, u.avatar_v, u.hide_last_seen,
             pm.last_read_id as peer_read, lm.id as last_id, lm.text as last_text,
             lm.created_at as last_at, lm.sender_id as last_sender,
             (select count(*) from messages m where m.chat_id = c.id and m.id > cm.last_read_id
@@ -251,7 +344,8 @@ app.get('/api/chats', auth, async (req, res) => {
     chats: r.rows.map((x) => ({
       id: Number(x.id),
       peer: { id: Number(x.peer_id), username: x.username, displayName: x.display_name,
-        online: clients.has(Number(x.peer_id)), lastSeen: x.last_seen },
+        online: clients.has(Number(x.peer_id)) && !x.hide_last_seen,
+        lastSeen: x.hide_last_seen ? null : x.last_seen, avatarV: x.has_avatar ? x.avatar_v : 0 },
       peerRead: Number(x.peer_read),
       lastText: x.last_text, lastAt: x.last_at, lastSender: x.last_sender ? Number(x.last_sender) : null,
       unread: Number(x.unread)
@@ -302,6 +396,8 @@ const memberIds = async (chatId) =>
 
 async function announce(userId, online) {
   if (!online) await q('update users set last_seen = now() where id = $1', [userId]);
+  const hs = (await q('select hide_last_seen from users where id = $1', [userId])).rows[0];
+  if (hs && hs.hide_last_seen) return;
   const peers = (await q(
     `select distinct b.user_id from chat_members a join chat_members b
        on b.chat_id = a.chat_id and b.user_id <> a.user_id where a.user_id = $1`, [userId])).rows;

@@ -177,6 +177,16 @@ export function mountAdmin(app, { clients, USERNAME_RE, startSession, PROD }) {
     res.json({ ok: true });
   });
 
+  r.post('/users/:id/grant', async (req, res) => {
+    const id = Number(req.params.id);
+    const amount = Math.trunc(Number(req.body.amount));
+    if (!Number.isFinite(amount) || amount <= 0 || amount > 1_000_000) return res.status(400).json({ error: 'Сумма от 1 до 1 000 000' });
+    const row = await q('update users set balance = balance + $1 where id = $2 returning balance', [amount, id]);
+    if (!row.rowCount) return res.status(404).json({ error: 'Пользователь не найден' });
+    await log(null, 'grant', id, { amount });
+    res.json({ ok: true });
+  });
+
   r.get('/logs', need('admin'), async (req, res) => {
     const rows = (await q(
       `select l.id, l.action, l.details, l.created_at, a.username as actor, t.username as target

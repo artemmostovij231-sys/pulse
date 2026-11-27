@@ -117,6 +117,7 @@ async function users() {
         sel.addEventListener('change', () => act(() => api(`/api/admin/users/${u.id}/role`, 'POST', { role: sel.value })));
         return sel;
       })() : null) : null,
+    el('button', { class: 'btn ghost', onclick: () => act(async () => { const a = prompt('Сколько искр выдать?'); if (a) await api(`/api/admin/users/${u.id}/grant`, 'POST', { amount: Number(a) }); }) }, '+ Искры'),
     u.phone === null && !u.blocked ? el('button', { class: 'btn', onclick: () => act(async () => { await api(`/api/admin/users/${u.id}/enter`, 'POST'); location.href = '/'; }) }, 'Войти в аккаунт') : null);
   input.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(() => load().catch(() => {}), 250); });
   content.replaceChildren(el('div', { class: 'panel' }, input, list));
@@ -147,7 +148,7 @@ async function create() {
 
 async function logs() {
   const { logs: ls } = await api('/api/admin/logs');
-  const names = { panel_login: 'Вход в панель', panel_login_failed: 'Неудачная попытка входа в панель', panel_password_changed: 'Смена пароля панели', enter_account: 'Вход в аккаунт', block: 'Блокировка', unblock: 'Разблокировка', role: 'Смена роли', create_account: 'Создан аккаунт без номера' };
+  const names = { panel_login: 'Вход в панель', panel_login_failed: 'Неудачная попытка входа в панель', panel_password_changed: 'Смена пароля панели', enter_account: 'Вход в аккаунт', grant: 'Выдача искр', block: 'Блокировка', unblock: 'Разблокировка', role: 'Смена роли', create_account: 'Создан аккаунт без номера' };
   content.replaceChildren(el('div', { class: 'panel' }, el('h3', {}, 'Журнал действий'),
     ...(ls.length ? ls.map((l) => el('div', { class: 'logrow' }, (names[l.action] || l.action) + (l.target ? ' → @' + l.target : ''),
       el('small', {}, fmt(l.at) + ' · @' + (l.actor || '—') + (l.details && l.details.to ? ' · ' + l.details.from + ' → ' + l.details.to : '')))) : [el('div', { class: 'empty' }, 'Записей пока нет')])));
