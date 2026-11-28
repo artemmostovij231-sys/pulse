@@ -110,3 +110,11 @@ create table if not exists gift_sends (
   created_at timestamptz not null default now()
 );
 create index if not exists gift_sends_to_idx on gift_sends (to_id, created_at desc);
+
+-- Аккаунты, в которые уже входили на этом устройстве (для мгновенного переключения без пароля)
+create table if not exists device_accounts (
+  device_hash text not null,
+  user_id bigint not null references users(id) on delete cascade,
+  last_used timestamptz not null default now(),
+  primary key (device_hash, user_id)
+);

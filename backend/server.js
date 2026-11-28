@@ -74,11 +74,24 @@ const auth = async (req, res, next) => {
   req.user = u;
   next();
 };
+const DEV_COOKIE = 'pulse_dev';
+// Запоминаем, что в этот аккаунт уже входили с этого устройства (cookie устройства хранится только как хеш).
+async function touchDevice(req, res, userId) {
+  let dev = req.cookies[DEV_COOKIE];
+  if (!dev) {
+    dev = token();
+    res.cookie(DEV_COOKIE, dev, { httpOnly: true, sameSite: 'strict', secure: PROD, maxAge: 365 * 864e5 });
+    req.cookies[DEV_COOKIE] = dev;
+  }
+  await q(`insert into device_accounts (device_hash, user_id) values ($1, $2)
+           on conflict (device_hash, user_id) do update set last_used = now()`, [sha(dev), userId]);
+}
 async function startSession(req, res, userId) {
   const t = token();
   await q(`insert into sessions (token_hash, user_id, user_agent, expires_at)
            values ($1, $2, $3, now() + interval '30 days')`,
     [sha(t), userId, (req.get('user-agent') || '').slice(0, 200)]);
+  await touchDevice(req, res, userId);
   res.cookie(COOKIE, t, { httpOnly: true, sameSite: 'strict', secure: PROD, maxAge: 30 * 864e5 });
 }
 
@@ -158,7 +171,15 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
 });
 
 app.post('/api/auth/logout', async (req, res) => {
-  if (req.cookies[COOKIE]) await q('delete from sessions where token_hash = $1', [sha(req.cookies[COOKIE])]);
+  const dev = req.cookies[DEV_COOKIE], t = req.cookies[COOKIE];
+  const u = await sessionUser(t);
+  if (t) await q('delete from sessions where token_hash = $1', [sha(t)]);
+  if (u && dev) {
+    await q('delete from device_accounts where device_hash = $1 and user_id = $2', [sha(dev), u.id]);
+    const n = (await q(`select d.user_id from device_accounts d join users x on x.id = d.user_id
+                        where d.device_hash = $1 and not x.is_blocked order by d.last_used desc limit 1`, [sha(dev)])).rows[0];
+    if (n) { await startSession(req, res, n.user_id); return res.json({ ok: true, switched: true }); }
+  }
   res.clearCookie(COOKIE);
   res.json({ ok: true });
 });
@@ -373,6 +394,36 @@ app.get('/api/chats/:id/messages', auth, async (req, res) => {
   const before = Number(req.query.before) || 9e15;
   const r = await q(`${MSG_SQL} where m.chat_id = $1 and m.id < $2 order by m.id desc limit 50`, [chatId, before]);
   res.json({ messages: r.rows.reverse().map(shapeMsg) });
+});
+
+/* Переключение между аккаунтами этого устройства без пароля */
+app.get('/api/accounts', auth, async (req, res) => {
+  await touchDevice(req, res, req.user.id);
+  const rows = (await q(
+    `select u.id, u.username, u.display_name, u.has_avatar, u.avatar_v from device_accounts d join users u on u.id = d.user_id
+     where d.device_hash = $1 and not u.is_blocked order by d.last_used desc`, [sha(req.cookies[DEV_COOKIE])])).rows;
+  res.json({ accounts: rows.map((u) => ({ id: Number(u.id), username: u.username, displayName: u.display_name,
+    avatarV: u.has_avatar ? u.avatar_v : 0, current: Number(u.id) === Number(req.user.id) })) });
+});
+app.post('/api/accounts/switch', auth, async (req, res) => {
+  const dev = req.cookies[DEV_COOKIE];
+  const id = Number(req.body.userId);
+  if (!dev || !Number.isInteger(id)) return res.status(400).json({ error: 'Неверный запрос' });
+  const ok = await q(`select 1 from device_accounts d join users u on u.id = d.user_id
+                      where d.device_hash = $1 and d.user_id = $2 and not u.is_blocked`, [sha(dev), id]);
+  if (!ok.rowCount) return res.status(403).json({ error: 'В этот аккаунт нужно войти заново' });
+  await q('delete from sessions where token_hash = $1', [sha(req.cookies[COOKIE])]);
+  await startSession(req, res, id);
+  res.json({ ok: true });
+});
+
+app.post('/api/me/delete', auth, async (req, res) => {
+  if (String(req.body.confirm) !== 'УДАЛИТЬ') return res.status(400).json({ error: 'Введите слово УДАЛИТЬ' });
+  if (req.user.role === 'owner') return res.status(403).json({ error: 'Владелец не может удалить аккаунт' });
+  for (const ws of clients.get(Number(req.user.id)) || []) ws.close(4001, 'deleted');
+  await q('delete from users where id = $1', [req.user.id]);
+  res.clearCookie(COOKIE);
+  res.json({ ok: true });
 });
 
 mountAdmin(app, { clients, USERNAME_RE, startSession, PROD });

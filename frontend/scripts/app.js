@@ -21,7 +21,8 @@ const ICONS = {
   chats: '<path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/>',
   user: '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
   send: '<path d="M22 2 11 13"/><path d="M22 2l-7 20-4-9-9-4z"/>',
-  back: '<path d="M15 18l-6-6 6-6"/>'
+  back: '<path d="M15 18l-6-6 6-6"/>',
+  gear: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>'
 };
 const icon = (name) => {
   const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -56,9 +57,31 @@ function avatar(name, id, cls = '', online = false, v = 0) {
   return a;
 }
 
+/* ───────── Личные настройки интерфейса (хранятся на устройстве) ───────── */
+const PREFS_KEY = 'pulse_prefs';
+const prefs = Object.assign({ theme: 'dark', accent: 'violet', notify: true, sound: true },
+  (() => { try { return JSON.parse(localStorage.getItem(PREFS_KEY)) || {}; } catch { return {}; } })());
+const savePrefs = () => { try { localStorage.setItem(PREFS_KEY, JSON.stringify(prefs)); } catch { /* ignore */ } };
+function applyPrefs() {
+  const t = prefs.theme === 'system' ? (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark') : prefs.theme;
+  document.documentElement.dataset.theme = t;
+  document.documentElement.dataset.accent = prefs.accent;
+  const m = document.querySelector('meta[name=theme-color]'); if (m) m.setAttribute('content', t === 'light' ? '#f4f4fa' : '#0c0c12');
+}
+applyPrefs();
+let actx;
+function beep() {
+  try {
+    actx = actx || new (window.AudioContext || window.webkitAudioContext)();
+    const o = actx.createOscillator(), g = actx.createGain();
+    o.frequency.value = 880; g.gain.value = 0.04; o.connect(g); g.connect(actx.destination);
+    o.start(); o.stop(actx.currentTime + 0.12);
+  } catch { /* ignore */ }
+}
+
 /* ───────── Состояние ───────── */
 const S = { me: null, chats: [], activeId: null, msgs: {}, ws: null, online: false,
-  reply: null, editing: null, typing: {}, tab: 'chats', query: '', results: null };
+  reply: null, editing: null, typing: {}, adding: false, tab: 'chats', page: null, query: '', results: null };
 
 /* ───────── Заставка ───────── */
 async function boot() {
@@ -76,9 +99,12 @@ async function boot() {
 }
 
 /* ───────── Регистрация и вход ───────── */
+function afterLogin() { if (S.adding) location.reload(); else startMain(); }
+
 function authCard(...kids) {
   root.replaceChildren(el('div', { class: 'auth' }, el('div', { class: 'card' },
-    el('img', { class: 'lg', src: '/assets/logo.svg', alt: '' }), ...kids)));
+    el('img', { class: 'lg', src: '/assets/logo.svg', alt: '' }), ...kids,
+    S.adding ? el('button', { class: 'linkbtn', onclick: () => location.reload() }, '← Вернуться к аккаунту') : null)));
 }
 
 function authLogin() {
@@ -93,7 +119,7 @@ function authLogin() {
       e.preventDefault(); err.textContent = ''; btn.disabled = true;
       try {
         await api('/api/auth/login', 'POST', { username: un.value, password: pw.value });
-        S.me = (await api('/api/me')).user; startMain();
+        S.me = (await api('/api/me')).user; afterLogin();
       } catch (x) { err.textContent = x.message; btn.disabled = false; }
     } }, el('label', {}, 'Username', un), el('label', {}, 'Пароль', pw), err, btn,
       el('button', { class: 'btn ghost', type: 'button', onclick: authPhone }, 'Войти или зарегистрироваться по номеру')));
@@ -133,7 +159,7 @@ function authCode(phoneValue, dev) {
       e.preventDefault(); err.textContent = ''; btn.disabled = true;
       try {
         const r = await api('/api/auth/verify-code', 'POST', { phone: phoneValue, code: code.value.trim() });
-        if (r.registered) { S.me = (await api('/api/me')).user; startMain(); }
+        if (r.registered) { S.me = (await api('/api/me')).user; afterLogin(); }
         else authProfile(r.ticket);
       } catch (x) { err.textContent = x.message; btn.disabled = false; }
     } }, el('label', {}, 'Код из SMS', code), err, btn,
@@ -170,7 +196,7 @@ function authProfile(ticket) {
       e.preventDefault(); err.textContent = ''; btn.disabled = true;
       try {
         await api('/api/auth/register', 'POST', { ticket, username: un.value, displayName: name.value, bio: bio.value });
-        S.me = (await api('/api/me')).user; startMain();
+        S.me = (await api('/api/me')).user; afterLogin();
       } catch (x) { err.textContent = x.message; btn.disabled = !available; }
     } }, el('label', {}, 'Username', un), hint, el('label', {}, 'Имя', name), el('label', {}, 'О себе', bio), err, btn));
   un.focus();
@@ -193,11 +219,13 @@ function renderSide() {
   const side = $('#side');
   const conn = el('div', { class: 'conn' + (S.online ? ' on' : ''), id: 'conn' }, el('i'), S.online ? 'В сети' : 'Подключение…');
   const nav = el('nav', { class: 'nav' },
-    ...[['chats', 'Чаты'], ['profile', 'Профиль']].map(([id, label]) =>
-      el('button', { class: S.tab === id ? 'on' : '', onclick: () => { S.tab = id; renderSide(); } },
-        icon(id === 'chats' ? 'chats' : 'user'), label)));
-  const head = el('div', { class: 'side-head' }, el('img', { src: '/assets/logo.svg', alt: '' }), el('b', {}, 'Pulse'), conn);
+    ...[['chats', 'Чаты'], ['profile', 'Профиль'], ['settings', 'Настройки']].map(([id, label]) =>
+      el('button', { class: S.tab === id ? 'on' : '', onclick: () => { S.tab = id; S.page = null; renderSide(); } },
+        icon({ chats: 'chats', profile: 'user', settings: 'gear' }[id]), label)));
+  const head = el('div', { class: 'side-head' }, el('img', { src: '/assets/logo.svg', alt: '' }), el('b', {}, 'Pulse'), conn,
+    el('button', { class: 'hbtn', 'aria-label': 'Аккаунты', onclick: accountsSheet }, avatar(S.me.displayName, S.me.id, 'sm', false, S.me.avatarV)));
   if (S.tab === 'profile') { side.replaceChildren(head, profileView(), nav); return; }
+  if (S.tab === 'settings') { side.replaceChildren(head, settingsView(), nav); return; }
 
   const search = el('input', { type: 'search', placeholder: 'Поиск людей по username или имени', value: S.query, id: 'q' });
   let timer;
@@ -261,58 +289,149 @@ function giftCells(gifts) {
     : [el('span', { class: 'sub', style: 'color:var(--muted)' }, 'Подарков пока нет')];
 }
 
+function editProfile() {
+  const body = openSheet();
+  const close = () => body.closest('.sheet-back').remove();
+  const name = el('input', { value: S.me.displayName, maxlength: 50 });
+  const bio = el('textarea', { rows: 4, maxlength: 200, placeholder: 'Пара слов о себе' }); bio.value = S.me.bio || '';
+  const msg = el('div', { class: 'err' });
+  body.replaceChildren(
+    el('h3', {}, 'Редактировать профиль'),
+    el('div', { class: 'phead' }, avatar(S.me.displayName, S.me.id, 'xl', false, S.me.avatarV),
+      el('div', { class: 'acts' },
+        el('button', { class: 'btn ghost', onclick: () => pickAvatar(() => { close(); renderSide(); }) }, 'Выбрать фото'),
+        S.me.avatarV ? el('button', { class: 'btn ghost', onclick: async () => { await api('/api/me/avatar', 'DELETE'); S.me.avatarV = 0; close(); renderSide(); } }, 'Удалить') : null)),
+    el('label', {}, 'Имя', name), el('label', {}, 'О себе', bio), msg,
+    el('button', { class: 'btn', onclick: async () => {
+      try { S.me = { ...S.me, ...(await api('/api/me', 'PATCH', { displayName: name.value, bio: bio.value })).user }; close(); renderSide(); }
+      catch (x) { msg.textContent = x.message; }
+    } }, 'Сохранить'));
+}
+
 function profileView() {
   const me = S.me;
-  const name = el('input', { value: me.displayName, maxlength: 50 });
-  const bio = el('textarea', { rows: 3, maxlength: 200 }); bio.value = me.bio || '';
-  const msg = el('div', { class: 'hint ok' });
-  const save = async (extra = {}) => {
-    try {
-      S.me = { ...S.me, ...(await api('/api/me', 'PATCH', { displayName: name.value, bio: bio.value, ...extra })).user };
-      msg.className = 'hint ok'; msg.textContent = 'Сохранено';
-    } catch (x) { msg.className = 'hint bad'; msg.textContent = x.message; }
-  };
-  const toggle = (label, key) => {
-    const i = el('input', { type: 'checkbox', checked: me[key] });
-    i.addEventListener('change', () => save({ [key]: i.checked }));
-    return el('label', { class: 'tg' }, i, el('span', {}, label));
-  };
+  const mine = el('div', { class: 'gift-row' }, ...giftCells([]));
+  api('/api/users/' + me.id).then((d) => mine.replaceChildren(...giftCells(d.gifts))).catch(() => {});
   const bal = el('b', {}, `${me.balance} ${CUR}`);
   const bmsg = el('div', { class: 'hint' });
   const bonus = el('button', { class: 'btn ghost', onclick: async () => {
     try { const r = await api('/api/bonus/claim', 'POST'); S.me.balance = r.balance; bal.textContent = `${r.balance} ${CUR}`; bmsg.className = 'hint ok'; bmsg.textContent = 'Бонус получен!'; }
     catch (x) { bmsg.className = 'hint bad'; bmsg.textContent = x.message; }
-  } }, 'Ежедневный бонус');
-  const mine = el('div', { class: 'gift-row' }, ...giftCells([]));
-  api('/api/users/' + me.id).then((d) => mine.replaceChildren(...giftCells(d.gifts))).catch(() => {});
-  const cur = el('input', { type: 'password', placeholder: 'Текущий пароль', autocomplete: 'current-password' });
-  const nxt = el('input', { type: 'password', placeholder: 'Новый пароль (от 8 символов)', autocomplete: 'new-password' });
-  const pmsg = el('div', { class: 'hint' });
-  const passBtn = el('button', { class: 'btn ghost', onclick: async () => {
-    try {
-      await api('/api/me/password', 'POST', { current: cur.value, next: nxt.value });
-      S.me.hasPassword = true; pmsg.className = 'hint ok'; pmsg.textContent = 'Пароль изменён'; cur.value = ''; nxt.value = '';
-    } catch (x) { pmsg.className = 'hint bad'; pmsg.textContent = x.message; }
-  } }, 'Сменить пароль');
-  const staff = me.panel || ['owner', 'admin', 'moderator'].includes(me.role);
-  const av = el('button', { class: 'avbtn', 'aria-label': 'Сменить фото', onclick: () => pickAvatar(renderSide) }, avatar(me.displayName, me.id, 'xl', false, me.avatarV), el('span', { class: 'camera' }, 'Изменить'));
-  return el('div', { class: 'profile' },
-    av,
-    me.avatarV ? el('button', { class: 'linkbtn', onclick: async () => { await api('/api/me/avatar', 'DELETE'); S.me.avatarV = 0; renderSide(); } }, 'Удалить фото') : null,
-    el('h3', {}, me.displayName), el('div', { class: 'un' }, me.username ? '@' + me.username : ''),
-    el('div', { class: 'un' }, 'Номер: ' + (me.phone || 'Не привязан')),
-    el('div', { class: 'f' },
-      el('div', { class: 'balance' }, el('div', {}, el('small', {}, 'Баланс'), bal), bonus), bmsg,
-      el('label', {}, 'Мои подарки'), mine,
-      el('label', {}, 'Имя', name), el('label', {}, 'О себе', bio),
-      el('button', { class: 'btn', onclick: () => save() }, 'Сохранить'), msg,
-      el('label', {}, 'Приватность'),
-      toggle('Показывать мой номер другим', 'showPhone'),
-      toggle('Показывать мой username и искать по нему', 'showUsername'),
-      toggle('Скрывать «онлайн» и «был(а) в сети»', 'hideLastSeen'),
-      staff ? el('a', { class: 'btn ghost', href: '/admin.html', style: 'text-align:center;text-decoration:none' }, 'Админ-панель') : null,
-      el('label', {}, 'Пароль'), me.hasPassword ? cur : null, nxt, pmsg, passBtn,
-      el('button', { class: 'btn danger', onclick: logout }, 'Выйти из аккаунта')));
+  } }, 'Бонус дня');
+  const info = (k, v) => el('div', { class: 'prow' }, el('small', {}, k), el('span', {}, v));
+  return el('div', { class: 'pscreen' },
+    el('div', { class: 'hero' }, el('div', { class: 'banner' }),
+      el('button', { class: 'avbtn', 'aria-label': 'Сменить фото', onclick: () => pickAvatar(renderSide) },
+        avatar(me.displayName, me.id, 'xl', false, me.avatarV), el('span', { class: 'camera' }, 'Фото')),
+      el('h2', {}, me.displayName),
+      el('div', { class: 'un' }, me.username ? '@' + me.username : ''),
+      el('p', { class: 'bio' + (me.bio ? '' : ' muted') }, me.bio || 'Добавьте описание о себе'),
+      el('button', { class: 'btn ghost', onclick: editProfile }, 'Редактировать профиль')),
+    el('div', { class: 'card2' }, el('div', { class: 'balance' }, el('div', {}, el('small', {}, 'Баланс'), bal), bonus), bmsg),
+    el('div', { class: 'card2' }, el('small', { class: 'cap' }, 'Мои подарки'), mine),
+    el('div', { class: 'card2' }, info('Номер', me.phone || 'Не привязан'), info('Username', me.username ? '@' + me.username : '—')));
+}
+
+/* ───────── Переключение аккаунтов ───────── */
+async function accountsSheet() {
+  const body = openSheet();
+  const close = () => body.closest('.sheet-back').remove();
+  try {
+    const { accounts } = await api('/api/accounts');
+    body.replaceChildren(
+      el('h3', {}, 'Аккаунты'),
+      el('div', { class: 'group' }, ...accounts.map((a) => el('button', { class: 'srow', onclick: async () => {
+        if (a.current) return close();
+        try { await api('/api/accounts/switch', 'POST', { userId: a.id }); location.reload(); } catch (x) { alert(x.message); }
+      } }, avatar(a.displayName, a.id, 'sm', false, a.avatarV),
+        el('div', { class: 'mid' }, el('b', {}, a.displayName), el('small', {}, a.username ? '@' + a.username : '')),
+        a.current ? el('span', { class: 'chev' }, '✓') : null))),
+      el('button', { class: 'btn', onclick: () => { close(); S.adding = true; authPhone(); } }, '＋ Добавить аккаунт'));
+  } catch (x) { body.replaceChildren(el('div', { class: 'empty' }, x.message)); }
+}
+
+/* ───────── Настройки ───────── */
+const ACCENTS = [['violet', '#7c5cff'], ['blue', '#2f7bff'], ['green', '#18b97a'], ['pink', '#ff5c9d'], ['orange', '#ff8a3c']];
+
+function tgl(label, sub, checked, onchange) {
+  const i = el('input', { type: 'checkbox', class: 'switch', checked });
+  i.addEventListener('change', () => onchange(i.checked, i));
+  return el('label', { class: 'trow' }, el('div', { class: 'mid' }, el('b', {}, label), sub ? el('small', {}, sub) : null), i);
+}
+async function savePrivacy(extra) {
+  try { S.me = { ...S.me, ...(await api('/api/me', 'PATCH', extra)).user }; } catch (x) { alert(x.message); }
+}
+
+function settingsView() {
+  const wrap = (title, ...kids) => el('div', { class: 'settings' },
+    el('div', { class: 'spage-head' }, el('button', { class: 'back2', onclick: () => { S.page = null; renderSide(); } }, '‹ Назад'), el('h3', {}, title)), ...kids);
+  const info = (k, v) => el('div', { class: 'prow' }, el('small', {}, k), el('span', {}, v));
+
+  if (S.page === 'account') {
+    return wrap('Аккаунт',
+      el('div', { class: 'group' }, info('Имя', S.me.displayName), info('Username', S.me.username ? '@' + S.me.username : '—'), info('Номер', S.me.phone || 'Не привязан')),
+      el('button', { class: 'btn ghost', onclick: () => { S.tab = 'profile'; S.page = null; renderSide(); editProfile(); } }, 'Изменить имя и описание'),
+      el('button', { class: 'btn danger', onclick: logout }, 'Выйти из аккаунта'),
+      el('button', { class: 'linkbtn', onclick: async () => {
+        const w = prompt('Аккаунт и все ваши сообщения будут удалены безвозвратно. Для подтверждения введите слово УДАЛИТЬ');
+        if (w === null) return;
+        try { await api('/api/me/delete', 'POST', { confirm: w }); await logout(); } catch (x) { alert(x.message); }
+      } }, 'Удалить аккаунт'));
+  }
+  if (S.page === 'privacy') {
+    return wrap('Приватность', el('div', { class: 'group' },
+      tgl('Показывать мой номер', 'Другие увидят его в вашем профиле', S.me.showPhone, (v) => savePrivacy({ showPhone: v })),
+      tgl('Показывать username', 'Если выключить, вас не найдут по username', S.me.showUsername, (v) => savePrivacy({ showUsername: v })),
+      tgl('Скрывать «онлайн»', 'Никто не увидит, когда вы в сети', S.me.hideLastSeen, (v) => savePrivacy({ hideLastSeen: v }))));
+  }
+  if (S.page === 'notify') {
+    const hint = el('div', { class: 'hint bad' }, ('Notification' in window && Notification.permission === 'denied') ? 'Уведомления запрещены в настройках браузера' : '');
+    return wrap('Уведомления', el('div', { class: 'group' },
+      tgl('Уведомления в браузере', 'Показывать, когда вкладка закрыта или скрыта', prefs.notify, async (v) => {
+        prefs.notify = v; savePrefs();
+        if (v && 'Notification' in window && Notification.permission === 'default') await Notification.requestPermission();
+        hint.textContent = (v && 'Notification' in window && Notification.permission === 'denied') ? 'Уведомления запрещены в настройках браузера' : '';
+      }),
+      tgl('Звук сообщений', 'Короткий сигнал при новом сообщении', prefs.sound, (v) => { prefs.sound = v; savePrefs(); if (v) beep(); })), hint);
+  }
+  if (S.page === 'look') {
+    const seg = el('div', { class: 'seg' }, ...[['dark', 'Тёмная'], ['light', 'Светлая'], ['system', 'Системная']].map(([id, label]) =>
+      el('button', { class: prefs.theme === id ? 'on' : '', onclick: () => { prefs.theme = id; savePrefs(); applyPrefs(); renderSide(); } }, label)));
+    const sw = el('div', { class: 'swatches' }, ...ACCENTS.map(([id, color]) =>
+      el('button', { class: 'sw-c' + (prefs.accent === id ? ' on' : ''), style: `background:${color}`, 'aria-label': id, onclick: () => { prefs.accent = id; savePrefs(); applyPrefs(); renderSide(); } })));
+    return wrap('Внешний вид', el('small', { class: 'cap' }, 'Тема'), seg, el('small', { class: 'cap' }, 'Цвет акцента'), sw);
+  }
+  if (S.page === 'security') {
+    const cur = el('input', { type: 'password', placeholder: 'Текущий пароль', autocomplete: 'current-password' });
+    const nxt = el('input', { type: 'password', placeholder: 'Новый пароль (от 8 символов)', autocomplete: 'new-password' });
+    const pmsg = el('div', { class: 'hint' });
+    return wrap('Безопасность',
+      el('p', { class: 'sub', style: 'color:var(--muted);font-size:14px' }, S.me.hasPassword ? 'Смена пароля завершит вход на других устройствах.' : 'Задайте пароль, чтобы входить по username без кода.'),
+      S.me.hasPassword ? cur : null, nxt, pmsg,
+      el('button', { class: 'btn', onclick: async () => {
+        try { await api('/api/me/password', 'POST', { current: cur.value, next: nxt.value }); S.me.hasPassword = true; pmsg.className = 'hint ok'; pmsg.textContent = 'Пароль изменён'; cur.value = ''; nxt.value = ''; }
+        catch (x) { pmsg.className = 'hint bad'; pmsg.textContent = x.message; }
+      } }, 'Сохранить пароль'));
+  }
+  if (S.page === 'about') {
+    return wrap('О Pulse', el('div', { class: 'group' }, info('Версия', '0.1'), info('Сервер', location.host)),
+      el('p', { class: 'sub', style: 'color:var(--muted);font-size:14px' }, 'Pulse: мессенджер с личными чатами, подарками и профилями.'));
+  }
+
+  const item = (ic, label, sub, pg) => el('button', { class: 'srow', onclick: () => { S.page = pg; renderSide(); } },
+    el('span', { class: 'sic' }, ic), el('div', { class: 'mid' }, el('b', {}, label), el('small', {}, sub)), el('span', { class: 'chev' }, '›'));
+  const staff = S.me.panel || ['owner', 'admin', 'moderator'].includes(S.me.role);
+  return el('div', { class: 'settings' }, el('h3', { class: 'stitle' }, 'Настройки'),
+    el('div', { class: 'group' },
+      el('button', { class: 'srow', onclick: accountsSheet }, el('span', { class: 'sic' }, '👥'), el('div', { class: 'mid' }, el('b', {}, 'Аккаунты'), el('small', {}, 'Переключение без пароля')), el('span', { class: 'chev' }, '›')),
+      item('👤', 'Аккаунт', 'Данные, выход, удаление', 'account'),
+      item('🔒', 'Приватность', 'Номер, username, онлайн', 'privacy'),
+      item('🔔', 'Уведомления', 'Браузер и звук', 'notify'),
+      item('🎨', 'Внешний вид', 'Тема и цвет', 'look'),
+      item('🛡️', 'Безопасность', 'Пароль', 'security')),
+    el('div', { class: 'group' },
+      staff ? el('a', { class: 'srow', href: '/admin.html' }, el('span', { class: 'sic' }, '⚙️'), el('div', { class: 'mid' }, el('b', {}, 'Админ-панель'), el('small', {}, 'Управление сервером')), el('span', { class: 'chev' }, '›')) : null,
+      item('ℹ️', 'О Pulse', 'Версия и сервер', 'about')));
 }
 
 /* ───────── Профиль другого человека и подарки ───────── */
@@ -371,9 +490,11 @@ async function giftPicker(u, body, done) {
 }
 
 async function logout() {
-  try { await api('/api/auth/logout', 'POST'); } catch { /* ignore */ }
+  let out = {};
+  try { out = await api('/api/auth/logout', 'POST'); } catch { /* ignore */ }
+  if (out.switched) { location.reload(); return; }
   const ws = S.ws; S.ws = null; S.me = null; ws && ws.close();
-  Object.assign(S, { chats: [], activeId: null, msgs: {}, reply: null, editing: null, tab: 'chats', query: '', results: null });
+  Object.assign(S, { chats: [], activeId: null, msgs: {}, reply: null, editing: null, tab: 'chats', page: null, query: '', results: null });
   authPhone();
 }
 
@@ -511,6 +632,7 @@ function connect() {
 function onWs(m) {
   if (m.t === 'message') {
     const msg = m.message;
+    if (prefs.sound && msg.senderId !== S.me.id) beep();
     const list = S.msgs[msg.chatId];
     if (list && !list.some((x) => x.id === msg.id)) list.push(msg);
     delete S.typing[msg.chatId];
@@ -549,7 +671,7 @@ function refreshStatus() {
 
 /* Уведомления браузера: показываем, если вкладка скрыта */
 function notify(msg) {
-  if (!S.me || msg.senderId === S.me.id || !document.hidden || !('Notification' in window)) return;
+  if (!S.me || !prefs.notify || msg.senderId === S.me.id || !document.hidden || !('Notification' in window)) return;
   if (Notification.permission === 'default') Notification.requestPermission();
   if (Notification.permission !== 'granted') return;
   const c = S.chats.find((x) => x.id === msg.chatId);
